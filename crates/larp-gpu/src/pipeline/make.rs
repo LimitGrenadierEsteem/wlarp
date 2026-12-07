@@ -41,6 +41,10 @@ use super::host::{GraphicsState, HostPipeline};
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
+    /// One-shot character material and lighting outputs cannot be lost to
+    /// the frame's PSO wait budget. Classified once per shared shader.
+    critical_material: bool,
+    critical_failure_reported: AtomicBool,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
@@ -75,8 +79,13 @@ unsafe impl Sync for Pending {}
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        let critical_material = shaders.iter().any(|s| {
+            *s.material_bake.get_or_init(|| critical_material_shader(s.stage, &s.hash, &s.container))
+        });
         Pending {
             shaders,
+            critical_material,
+            critical_failure_reported: AtomicBool::new(false),
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
@@ -96,6 +105,8 @@ impl Pending {
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
         Pending {
             shaders: base.shaders.clone(),
+            critical_material: base.critical_material,
+            critical_failure_reported: AtomicBool::new(false),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
@@ -228,8 +239,7 @@ impl Pending {
     /// results are read by later passes and frames, and the title's
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
-        self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+        self.computes() || self.critical_material
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -259,7 +269,6 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
 /// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
 fn entry_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
@@ -268,6 +277,22 @@ fn entry_name(container: &[u8]) -> Option<&str> {
         .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
         .map_or(0, |i| i + 1);
     std::str::from_utf8(&container[start..end]).ok()
+}
+
+/// Hashes cover the known build; named decoration entry points also cover
+/// changed containers of the same pass in another build. The name is a
+/// conservative scheduling hint, never a replacement shader or material.
+fn critical_material_shader(stage: &str, hash: &str, container: &[u8]) -> bool {
+    stage == "pixel" && (crate::draw::BAKE_PIXEL_SHADERS.contains(&hash)
+        || entry_name(container).is_some_and(|name| {
+            name.starts_with("PS_BakeDecorations_") || name.starts_with("PS_DecorationBlend_")
+        }))
+}
+
+fn strict_material_wait(critical: bool, is_quad_variant: bool) -> bool {
+    // A quad-mask variant can use the already compiled base if unavailable.
+    // The actual material-writing base cannot.
+    critical && !is_quad_variant
 }
 
 /// A draw or dispatch with `p` was dropped while it was being made
@@ -490,6 +515,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if strict_material_wait(p.critical_material, p.base.is_some()) {
+            // The 4 s lasting-pass budget is not a correctness guarantee:
+            // a one-time draw skipped now cannot be recovered on the next frame.
+            let started = Instant::now();
+            wait_for(p, frame);
+            tracing::debug!(pipeline = %p.key, frame, ms = started.elapsed().as_millis() as u64,
+                ready = p.made.get().is_some_and(Option::is_some), shaders = ?p.shaders,
+                "material bake: required PSO wait");
+        } else {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -522,8 +556,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
         }
+        }
     }
-    p.made.get()?.as_ref()
+    let result = p.made.get()?.as_ref();
+    if result.is_none() && strict_material_wait(p.critical_material, p.base.is_some())
+        && !p.critical_failure_reported.swap(true, Ordering::Relaxed) {
+        tracing::error!(pipeline = %p.key, frame, shaders = ?p.shaders,
+            "material bake: required pipeline creation failed; persistent material or lighting output may be missing");
+    }
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1870,6 +1911,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
+            material_bake: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         });
@@ -1975,6 +2017,29 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn material_bakes_are_protected_across_hash_changes() {
+        for hash in crate::draw::BAKE_PIXEL_SHADERS {
+            assert!(critical_material_shader("pixel", hash, &[]));
+            assert!(!critical_material_shader("vertex", hash, &[]));
+        }
+        assert!(critical_material_shader("pixel", "new-hash", b"\0PS_BakeDecorations_abcd_Wrapped\0"));
+        assert!(critical_material_shader("pixel", "new-hash", b"\0PS_DecorationBlend_abcd_Wrapped\0"));
+        assert!(!critical_material_shader("pixel", "new-hash", b"\0PS_DeferredTextured_abcd_Wrapped\0"));
+        assert!(!critical_material_shader("compute", "new-hash", b"\0PS_BakeDecorations_abcd_Wrapped\0"));
+    }
+
+    #[test]
+    fn material_bake_wait_is_independent_of_optional_frame_budget() {
+        let p = pending("pixel", crate::draw::BAKE_PIXEL_SHADERS[0]);
+        assert!(p.lasting());
+        assert!(strict_material_wait(p.critical_material, p.base.is_some()));
+        let q = Pending::quad_of(&p);
+        assert!(q.critical_material);
+        assert!(!strict_material_wait(q.critical_material, q.base.is_some()));
+        assert!(!strict_material_wait(false, false));
     }
 
     #[test]

@@ -106,12 +106,12 @@ pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
+mod ranges;
 mod shadow;
 mod safecopy;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
-#[cfg(feature = "diagnostics")]
 mod skinstat;
 pub mod signature;
 pub mod texevents;

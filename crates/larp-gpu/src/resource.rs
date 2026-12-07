@@ -1123,6 +1123,8 @@ struct Resource {
 /// lists that name it).
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// Sparse binding diagnostics; the state follows this host allocation.
+    skin_bindings: Option<Box<crate::skinstat::State>>,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
     /// has it (`crate::barriers`; applied as each list is submitted,
@@ -1870,6 +1872,13 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 }
 
 impl HostTexture {
+    pub(crate) fn note_skin_binding(&self, title: usize, uav: bool) {
+        if let Some(state) = &self.skin_bindings {
+            state.note(std::ptr::from_ref(self) as usize, title, uav,
+                self.fed.load(std::sync::atomic::Ordering::Relaxed));
+        }
+    }
+
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1884,6 +1893,7 @@ impl HostTexture {
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
+            skin_bindings: crate::skinstat::candidate(&desc).then(|| Box::new(crate::skinstat::State::default())),
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -2026,6 +2036,9 @@ impl HostTexture {
 
 impl Drop for HostTexture {
     fn drop(&mut self) {
+        if let Some(state) = &self.skin_bindings {
+            state.report(std::ptr::from_ref(self) as usize);
+        }
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);

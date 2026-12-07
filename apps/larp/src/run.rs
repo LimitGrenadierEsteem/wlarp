@@ -126,11 +126,18 @@ pub fn run(
             println!("  missing      {}!{}", m.dll, m.symbol);
         }
     };
+    let mut dependency_imports = crate::script_hook::Imports::default();
     for (name, dll) in &dlls {
-        show(name, dll.bind_imports(&with_dlls, policy)?);
+        let report = dll.bind_imports(&with_dlls, policy)?;
+        dependency_imports.add(&report);
+        show(name, report);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    let main_report = image.bind_imports(&with_dlls, policy)?;
+    if execute {
+        crate::script_hook::prepare(exe, &hash, &image, &main_report, dependency_imports, dlls.len());
+    }
+    show(&exe_name, main_report);
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

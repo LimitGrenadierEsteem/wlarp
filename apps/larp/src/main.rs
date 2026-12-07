@@ -18,6 +18,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod run;
+mod script_hook;
 mod shader;
 mod subrender;
 mod translate;
