@@ -1050,6 +1050,7 @@ unsafe impl Sync for Live {}
 
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
+static RT_TABLE_UPLOAD_SAVED: AtomicU64 = AtomicU64::new(0);
 
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
@@ -2971,6 +2972,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
+            crate::cardzones::own(l, "layer: RT index decoding");
             ready.decode.bind(l);
         }
         for job in &mut jobs {
@@ -2989,6 +2991,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
         }
         if jobs.iter().any(|j| !j.positions.is_empty()) {
+            crate::cardzones::own(l, "layer: RT vertex decoding");
             ready.positions.bind(l);
         }
         for job in &mut jobs {
@@ -3022,6 +3025,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    // Uploads belong to this command list. Reuse only the same immutable
+    // Live snapshot, retaining its Arc so pointer identity cannot be recycled.
+    let mut uploaded_live: Option<(Arc<Live>, u64, u64)> = None;
+    let mut reused_bytes = 0u64;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3040,14 +3047,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        let (table_gpu, offsets_gpu) = if let Some((_, table_gpu, offsets_gpu)) = uploaded_live.as_ref().filter(|(saved, _, _)| Arc::ptr_eq(saved, &live)) {
+            reused_bytes = reused_bytes.saturating_add(table.len() as u64 * 8 + offsets.len() as u64 * 4);
+            (*table_gpu, *offsets_gpu)
+        } else {
+            let bytes = (table.len() as u64 * 8).max(16);
+            let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: the upload allocation belongs to this list and fits the immutable table.
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+            let bytes = (offsets.len() as u64 * 4).max(16);
+            let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: as above, for the offsets array.
+            unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+            uploaded_live = Some((live.clone(), table_gpu, offsets_gpu));
+            (table_gpu, offsets_gpu)
+        };
+        crate::cardzones::own(l, "layer: RT instance preparation");
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
@@ -3076,6 +3091,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
         tables.push((k, out.clone(), holds, ranges));
         written.push(out);
+    }
+    if reused_bytes != 0 {
+        RT_TABLE_UPLOAD_SAVED.fetch_add(reused_bytes, Ordering::Relaxed);
     }
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 2);
@@ -3110,8 +3128,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
     {
+        // Tables were appended in this same job-index order. Consume
+        // the sparse sequence once instead of scanning it for every job.
+        let mut tables = tables.iter().peekable();
         for (k, job) in jobs.iter_mut().enumerate() {
-            let instances = tables.iter().find(|t| t.0 == k);
+            let instances = if tables.peek().is_some_and(|t| t.0 == k) {
+                tables.next()
+            } else {
+                None
+            };
             if job.top && job.count > 0 && job.array.is_none() {
                 // No room for its instance array (counted).
                 map().as_mut().and_then(|m| gone(m, job.dest));
@@ -3390,6 +3415,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
+    crate::cardzones::own(l, "layer: RT postbuild sizes");
     give_sizes(l, post.as_ref(), &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
@@ -4459,6 +4485,8 @@ static FAILURES_SEEN: AtomicU64 = AtomicU64::new(0);
 /// of the sites with a candidate body.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
+    let saved = RT_TABLE_UPLOAD_SAVED.swap(0, Ordering::Relaxed);
+    if saved != 0 { tracing::info!(saved_bytes = saved, saved_bytes_per_frame = saved as f64 / frames.max(1.0), "RT immutable table upload reuse"); }
     let c: Vec<u64> = C.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let pc: Vec<Vec<u64>> = P.iter().map(|p| p.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect()).collect();
     let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(|e| e.into_inner()));

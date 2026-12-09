@@ -10,6 +10,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
+mod liveness;
+mod schedule;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -299,6 +301,21 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Count reachable emitted operations, not the backing arena (which
+    /// retains removed instructions). Static counts are not GPU ISA counts.
+    pub(super) fn instruction_counts(&self) -> [usize; 5] {
+        let mut out = [0; 5]; // blocks, phis, body, terminators, calls
+        for (b, reachable) in self.blocks.iter().zip(self.reached()) {
+            if !reachable { continue; }
+            out[0] += 1;
+            out[1] += b.phis.len();
+            out[2] += b.body.len();
+            out[3] += usize::from(b.term.is_some());
+            out[4] += b.body.iter().filter(|&&i| matches!(&self.insts[i as usize].op, Op::Call(..))).count();
+        }
+        out
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

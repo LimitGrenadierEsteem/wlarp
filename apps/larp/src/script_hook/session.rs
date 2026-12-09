@@ -25,9 +25,10 @@ pub(super) fn prepare(exe: &Path, report: Integration) -> Result<()> {
     let engine = std::env::current_exe()?;
     let engine_dir = engine.parent().context("engine has no parent directory")?;
     let dll = dll_path(engine_dir, std::env::var_os("LARP_SCRIPT_HOOK_DLL").map(PathBuf::from))?;
+    let dll_display = dll.display().to_string();
     SESSION.set(Mutex::new(Session {settings: Settings{exe,root,dll,report},owner:None,phase:Phase::Ready}))
         .map_err(|_| anyhow::anyhow!("ScriptHookVI session already configured"))?;
-    tracing::info!("ScriptHookVI: configured; waiting for verified in-game update thread");
+    tracing::info!(engine_dll=%dll_display, "ScriptHookVI: configured; waiting for verified in-game update thread");
     Ok(())
 }
 pub(super) fn configured() -> bool { SESSION.get().is_some() }

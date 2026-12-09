@@ -128,149 +128,9 @@ pub(crate) fn takes(view: &View) -> bool {
         && (crate::mips::is_handle(address(d)) || crate::resource::object_at(address(d)).is_none()))
 }
 
-/// How the levels of a texture of one description, from one first level,
-/// go from title memory to the host.
-pub(crate) struct Shape {
-    /// The console layout of the full description, plane 0.
-    layout: larp_formats::texture::Layout,
-    /// The title level that is the host texture's level 0.
-    base: u32,
-    /// The first title level uploaded: the view's first level, or 0 where
-    /// the layout does not put the levels from it at the start.
-    held: u32,
-    /// The host texture's levels.
-    levels: u32,
-    /// The bytes from the address that hold the uploaded levels: what the
-    /// detiling is handed (the whole layout where the levels are one run
-    /// per slice).
-    size: usize,
-    /// The pieces of those bytes read from title memory, (offset, length):
-    /// one run from 0. The rest of the `size` bytes is not read.
-    runs: Vec<(u64, u64)>,
-    /// The bytes of the levels shown: the entry's range.
-    len: u64,
-    /// The host texture's description (the title's from `base` on).
-    desc: [u32; 14],
-    footprints: OnceLock<Option<Footprints>>,
-}
-
-/// The uploaded subresources as the host lays them out for a copy (offsets
-/// from the upload memory's start), and their bytes.
-struct Footprints {
-    parts: Vec<crate::texture::Part>,
-    subresources: Vec<u32>,
-    total: u64,
-}
-
-impl Shape {
-    /// The console layout of the full description.
-    pub(crate) fn layout(&self) -> &larp_formats::texture::Layout {
-        &self.layout
-    }
-
-    /// The title level that is the host texture's level 0, and the first
-    /// title level it holds.
-    pub(crate) fn levels(&self) -> (u32, u32) {
-        (self.base, self.held)
-    }
-
-    /// The footprints, worked out from the description of its host
-    /// textures (`host`, [`Hosted`]'s).
-    fn footprints(&self, host: &D3D12_RESOURCE_DESC) -> Option<&Footprints> {
-        self.footprints.get_or_init(|| footprints(host, self.held - self.base, self.base)).as_ref()
-    }
-
-    /// Whether the levels it shows, at `start`, meet `[from, to)`.
-    fn meets(&self, start: u64, from: u64, to: u64) -> bool {
-        if self.runs.len() > 1 {
-            self.runs.iter().any(|&(at, len)| start + at < to && start + at + len > from)
-        } else {
-            start < to && start + self.len.max(1) > from
-        }
-    }
-}
-
-/// The footprints of the subresources from `first` on of a texture with
-/// the host description `d`, for title levels from `base` on: of one slice
-/// (or a 3D texture) every subresource from `first`; of several slices the
-/// levels from `first` of each slice.
-fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprints> {
-    let host = crate::host::host()?;
-    let mips = u32::from(d.MipLevels).max(1);
-    let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    let slices = if three_d { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
-    let subresources = mips * slices;
-    // The ranges of subresources copied, each (first, count).
-    let ranges: Vec<(u32, u32)> = if first == 0 || slices == 1 {
-        let first = first.min(subresources - 1);
-        vec![(first, subresources - first)]
-    } else {
-        let first = first.min(mips - 1);
-        (0..slices).map(|s| (s * mips + first, mips - first)).collect()
-    };
-    let mut parts = Vec::with_capacity(subresources as usize);
-    let mut subs = Vec::with_capacity(subresources as usize);
-    let mut total = 0u64;
-    for (start, count) in ranges {
-        // (A next range starts on the placement alignment; the first at 0.)
-        total = total.next_multiple_of(PLACEMENT);
-        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
-        let mut rows = vec![0u32; count as usize];
-        let mut bytes = 0;
-        // SAFETY: outputs for `count` subresources.
-        unsafe {
-            host.device.GetCopyableFootprints(
-                d,
-                start,
-                count,
-                0,
-                Some(footprints.as_mut_ptr()),
-                Some(rows.as_mut_ptr()),
-                None,
-                Some(&mut bytes),
-            );
-        }
-        for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
-            footprint.Offset += total;
-            let sub = start + i as u32;
-            let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
-            parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
-            subs.push(sub);
-        }
-        total += bytes;
-    }
-    Some(Footprints { parts, subresources: subs, total })
-}
-
-/// The pieces of a texture's memory laid out as `layout` that hold its
-/// levels from `first` on, (offset, length), smallest level first in each
-/// slice: one run from 0 for one slice (`Layout::bytes_from`), one run per
-/// slice for several (slice s at s times the slice's size, its levels from
-/// `first` a prefix of it: `tex_mip_commit_levels_q` 0x1443C4850 reads and
-/// maps them so per slice). `None` where the layout's slices are not the
-/// title's (3D, thick blocks, several samples) and `first` is not 0.
-fn runs(layout: &larp_formats::texture::Layout, first: u32) -> Option<Vec<(u64, u64)>> {
-    let d = &layout.desc;
-    if first == 0 || first >= d.mips {
-        return Some(vec![(0, layout.size)]);
-    }
-    if layout.slices == 1 {
-        return Some(vec![(0, layout.bytes_from(first))]);
-    }
-    if layout.thick || d.dimension == larp_formats::texture::Dimension::Tex3d || d.samples != 1 {
-        return None;
-    }
-    let end = layout.mips[first as usize..]
-        .iter()
-        .map(|m| match m.tail {
-            Some(_) => layout.alignment,
-            None => m.offset + u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes),
-        })
-        .max()
-        .unwrap_or(layout.slice_size)
-        .min(layout.slice_size);
-    Some((0..u64::from(layout.slices)).map(|s| (s * layout.slice_size, end)).collect())
-}
+mod shape;
+pub(crate) use shape::{Shape, handle_shape};
+use shape::{shape, runs, union, hash_runs, Footprints, footprints};
 
 /// The textures the title placed in `[base, base + len)`, for the line of
 /// the allocator whose arena that is (the textures of resources' chunks:
@@ -299,107 +159,6 @@ pub(crate) fn placed_in(base: u64, len: u64) -> (u64, u64, u64) {
         }
         whole += run.map_or(0, pages);
         (textures, bytes, whole)
-    })
-}
-
-/// The shape of a mip handle's texture of description `key` that holds the
-/// levels from `first` on (`crate::mips`).
-pub(crate) fn handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
-    shape(key, first, true)
-}
-
-/// Several textures' runs at one address as one list: sorted, joined where
-/// they meet.
-fn union(mut all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    all.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
-    for (at, len) in all {
-        match out.last_mut() {
-            Some((a, l)) if *a + *l >= at => *l = (*l).max(at + len - *a),
-            _ => out.push((at, len)),
-        }
-    }
-    out
-}
-
-/// The hash of the runs of `bytes`: of all of them as one when they are a
-/// single run from 0.
-fn hash_runs(bytes: &[u8], runs: &[(u64, u64)]) -> blake3::Hash {
-    if let [(0, len)] = runs {
-        return blake3::hash(&bytes[..*len as usize]);
-    }
-    let mut h = blake3::Hasher::new();
-    for &(at, len) in runs {
-        h.update(&bytes[at as usize..(at + len) as usize]);
-    }
-    h.finalize()
-}
-
-/// Whether the host takes block-compressed textures whose top level is no
-/// multiple of the block.
-fn unaligned_blocks() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let Some(host) = crate::host::host() else { return false };
-        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
-        // SAFETY: a plain query into a struct of its size.
-        let asked = unsafe {
-            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32)
-        };
-        let on = asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool();
-        tracing::debug!(
-            unaligned_blocks = on,
-            "texture events: block-compressed host textures that start at a level smaller than the block{}",
-            if on { " are made with that level on top" } else { " keep the title's top level" }
-        );
-        on
-    })
-}
-
-/// Shapes by description key, first level shown and whether the texture is
-/// a mip handle's (`crate::mips`); `None`: the layout library does not know
-/// the description.
-static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool), Option<Arc<Shape>>>> = Mutex::new(BTreeMap::new());
-
-fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
-    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
-        return s.clone();
-    }
-    let made = make_shape(key, first, handle).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
-    made
-}
-
-/// The shape of a texture of description `key` whose view shows the levels
-/// from `first` on. A placed texture holds them where the layout puts them
-/// at the start of its memory (else all levels); a mip handle's texture
-/// (`handle`) holds them always, of every slice: its levels come from the
-/// handle's reads and card copies, not from title memory.
-fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
-    let layout = crate::resource::placed_layout(key)?;
-    let mips = layout.desc.mips;
-    if layout.desc.swizzle.xor() || mips == 0 {
-        return None;
-    }
-    let shown = first > 0 && first < mips;
-    let held = if shown && (layout.bytes_from(first) < layout.size || handle) { first } else { 0 };
-    let block = layout.desc.block.max(1);
-    let top = |n: u32| (n >> held).max(1);
-    let unaligned = block > 1 && (top(layout.desc.width) % block != 0 || top(layout.desc.height) % block != 0);
-    let base = if held > 0 && unaligned && !unaligned_blocks() { 0 } else { held };
-    let size = layout.bytes_from(held);
-    let (size, runs) = (size as usize, vec![(0, size)]);
-    let len = crate::resource::placed_bytes_from(key, first).unwrap_or(size as u64);
-    Some(Shape {
-        base,
-        held,
-        levels: mips - base,
-        size,
-        runs,
-        len,
-        desc: crate::resource::placed_desc_from(key, base, mips),
-        footprints: OnceLock::new(),
-        layout,
     })
 }
 
@@ -845,40 +604,72 @@ impl Late {
     }
 }
 
+/// Owns a claimed read and its pending upload budget. In particular, an
+/// unwinding worker must not leave the state permanently at Reading.
+struct ReadClaim<'a> {
+    state: &'a Mutex<Bytes>,
+    settled: &'a std::sync::Condvar,
+    active: bool,
+    reservation: Option<(u64, u64)>,
+}
+impl<'a> ReadClaim<'a> {
+    /// Err(true): another worker owns the read; Err(false): no work remains.
+    fn begin(state: &'a Mutex<Bytes>, settled: &'a std::sync::Condvar, wait: bool) -> Result<Self, bool> {
+        let mut current = state.lock().unwrap_or_else(|e| e.into_inner());
+        while wait && matches!(*current, Bytes::Reading) {
+            current = settled.wait(current).unwrap_or_else(|e| e.into_inner());
+        }
+        if !matches!(*current, Bytes::Waiting) {
+            return Err(matches!(*current, Bytes::Reading));
+        }
+        *current = Bytes::Reading;
+        Ok(Self { state, settled, active: true, reservation: None })
+    }
+    fn finish(&mut self, to: Bytes) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = matches!(*state, Bytes::Reading);
+        if kept { *state = to; }
+        self.active = false;
+        drop(state);
+        self.settled.notify_all();
+        if let Some((epoch, bytes)) = self.reservation.take() && !kept {
+            with_queue(|q| q.refund(epoch, bytes));
+        }
+        kept
+    }
+}
+impl Drop for ReadClaim<'_> {
+    fn drop(&mut self) {
+        if !self.active { return; }
+        // A drain may retry the failed read; a concurrent release wins.
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, Bytes::Reading) { *state = Bytes::Waiting; }
+        drop(state);
+        self.settled.notify_all();
+        if let Some((epoch, bytes)) = self.reservation.take() {
+            with_queue(|q| q.refund(epoch, bytes));
+        }
+    }
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
-fn read_late(late: &Late, by_drain: bool) {
-    {
-        let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        if !matches!(*state, Bytes::Waiting) {
-            return;
-        }
-        *state = Bytes::Reading;
-    }
+fn read_late(late: &Late, by_drain: bool, wait_reading: bool) -> bool {
+    let mut claim = match ReadClaim::begin(&late.state, &late.settled, wait_reading) {
+        Ok(claim) => claim,
+        Err(joining) => return joining,
+    };
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
-    // No lock is held over the read: a release marks the upload and goes on.
-    let settle = |to: Bytes| {
-        let mut state = late.state();
-        let kept = matches!(*state, Bytes::Reading);
-        if kept {
-            *state = to;
-        }
-        drop(state);
-        late.settled.notify_all();
-        kept
-    };
+    // No lock is held over the read; the RAII claim releases waiters on unwind.
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
-        if settle(Bytes::Read(None, 0)) {
+        if claim.finish(Bytes::Read(None, 0)) {
             add(REFUSED, 1);
             let gone = with_registry(|r| {
                 let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
@@ -891,26 +682,27 @@ fn read_late(late: &Late, by_drain: bool) {
                 told(late.address);
             }
         }
-        return;
+        return false;
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            |q| by_drain || q.bytes == 0 || q.bytes.saturating_add(f.total) <= BOUND,
             |q, cut| {
                 if !by_drain {
                     q.bytes += f.total;
                 }
-                cut
+                (cut, q.epoch)
             },
         )
     });
-    let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
+    let (Some(f), Some(((buffer, offset, at), epoch))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
-        return;
+        claim.finish(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+        return false;
     };
+    if !by_drain { claim.reservation = Some((epoch, f.total)); }
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
     let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
@@ -920,16 +712,16 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
-        // Released while it was read: the bytes may be anything.
+    if !claim.finish(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+        // Released while it was read: the claim refunded its reservation.
         add(READ_RELEASED, 1);
-        return;
+        return false;
     }
     #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
         add(NOT_DETILED, 1);
-        return;
+        return false;
     }
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
     if by_drain {
@@ -954,32 +746,17 @@ fn read_late(late: &Late, by_drain: bool) {
             }
         });
     }
+    false
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+mod async_reads;
+
+/// Enqueue only opportunistic background work. The authoritative upload
+/// list remains in Queue, in title event order, including on overflow.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
-            }
-        }
-    });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
-    }
+    async_reads::send(late);
 }
+
 
 struct Arena {
     buffer: ID3D12Resource,
@@ -997,6 +774,7 @@ struct Queue {
     unbind: Vec<(u64, Arc<Hosted>)>,
     /// Upload bytes waiting.
     bytes: u64,
+    epoch: u64,
     arena: Option<Arena>,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
@@ -1005,6 +783,12 @@ struct Queue {
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
 unsafe impl Send for Queue {}
+
+impl Queue {
+    fn refund(&mut self, epoch: u64, bytes: u64) {
+        if self.epoch == epoch { self.bytes = self.bytes.saturating_sub(bytes); }
+    }
+}
 
 /// Upload memory a cut lacks ([`Queue::cut`]): a buffer of its own of
 /// that many bytes, or a new arena.
@@ -3638,8 +3422,12 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        // First help with all not-yet-started reads, without waiting for
+        // the background workers. Then join the remaining reads before
+        // publishing the ordered GPU upload batch.
+        let joining: Vec<_> = unread.iter().filter(|late| read_late(late, true, false)).collect();
+        for late in joining {
+            read_late(late, true, true);
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
@@ -3649,6 +3437,7 @@ pub(crate) fn take() -> Option<Drained> {
                 return Some(None);
             }
             q.bytes = 0;
+            q.epoch = q.epoch.wrapping_add(1);
             Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
         });
         match taken {
@@ -4142,6 +3931,7 @@ pub(crate) fn nulled_naming(view: Option<&View>) {
 /// The frame lines.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
+    async_reads::line();
     mips::report(frames);
     waits_report(frames);
     crate::texlevels::report(frames);
@@ -4906,5 +4696,47 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+
+#[cfg(test)]
+mod async_read_tests {
+    use super::*;
+
+    #[test]
+    fn claim_is_exclusive_and_panic_releases_it_for_retry() {
+        let state = Mutex::new(Bytes::Waiting);
+        let settled = std::sync::Condvar::new();
+        let result = std::panic::catch_unwind(|| {
+            let _claim = ReadClaim::begin(&state, &settled, false).ok().unwrap();
+            assert!(matches!(ReadClaim::begin(&state, &settled, false), Err(true)));
+            panic!("interrupted detile");
+        });
+        assert!(result.is_err());
+        assert!(matches!(*state.lock().unwrap(), Bytes::Waiting));
+        let mut claim = ReadClaim::begin(&state, &settled, true).ok().unwrap();
+        assert!(claim.finish(Bytes::Read(None, 0)));
+        assert!(matches!(ReadClaim::begin(&state, &settled, false), Err(false)));
+    }
+
+    #[test]
+    fn released_read_cannot_publish_or_be_restarted() {
+        let state = Mutex::new(Bytes::Waiting);
+        let settled = std::sync::Condvar::new();
+        let mut claim = ReadClaim::begin(&state, &settled, false).ok().unwrap();
+        *state.lock().unwrap() = Bytes::Dropped;
+        assert!(!claim.finish(Bytes::Read(None, 0)));
+        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+        assert!(matches!(ReadClaim::begin(&state, &settled, false), Err(false)));
+    }
+
+    #[test]
+    fn refund_does_not_debit_a_new_queue_epoch() {
+        let mut q = Queue { bytes: 100, epoch: 7, ..Queue::default() };
+        q.refund(6, 100);
+        assert_eq!(q.bytes, 100);
+        q.refund(7, 40);
+        assert_eq!(q.bytes, 60);
     }
 }

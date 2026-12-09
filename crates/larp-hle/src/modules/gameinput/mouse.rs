@@ -1988,7 +1988,8 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     };
     let ok = unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) };
     if ok == 0 {
-        tracing::warn!("mouse: RegisterRawInputDevices failed");
+        REGISTERED.store(false, Ordering::Release);
+        tracing::warn!(error=%std::io::Error::last_os_error(), "mouse: RegisterRawInputDevices failed; will retry");
     } else {
         tracing::info!("mouse: Raw Input registered for KB+M camera control");
     }
@@ -2034,14 +2035,14 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
         if capture {
             clip_cursor_to_client_center(hwnd);
             while ShowCursor(0) >= 0 {}
-            tracing::debug!("mouse: captured for camera look (centre-locked)");
+            tracing::info!("mouse: captured for camera look (centre-locked)");
         } else {
             ClipCursor(std::ptr::null());
             while ShowCursor(1) < 0 {}
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             discard_motion();
-            tracing::debug!("mouse: released");
+            tracing::info!("mouse: released");
         }
     }
 }
@@ -2630,6 +2631,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
+    if direct_active && (map_open || wheel_open || !captured) {
+        crate::mousehook::clear_motion();
+    }
 
     let mb = if captured {
         MOUSE_BUTTONS.load(Ordering::Relaxed)

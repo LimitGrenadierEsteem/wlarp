@@ -47,7 +47,11 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
-const LIVE_US: u64 = 100_000;
+// A slow title may call look_pull only once per frame.
+const LIVE_US: u64 = 500_000;
+fn recent_look(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) < LIVE_US
+}
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -68,6 +72,31 @@ static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+static INPUT_EVENTS: AtomicU64 = AtomicU64::new(0);
+static LOOK_CALLS_COUNT: AtomicU64 = AtomicU64::new(0);
+static APPLIED_COUNT: AtomicU64 = AtomicU64::new(0);
+static STALE_COUNT: AtomicU64 = AtomicU64::new(0);
+static REPORT_US: AtomicU64 = AtomicU64::new(0);
+static DIAGNOSTICS: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("LARP_MOUSE_DIAGNOSTICS").is_some_and(|v| v == "1"));
+
+fn report_motion() {
+    if !*DIAGNOSTICS { return; }
+    let now = now_us();
+    let previous = REPORT_US.load(Ordering::Relaxed);
+    if now.saturating_sub(previous) >= 2_000_000
+        && REPORT_US.compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        tracing::info!(
+            input_events = INPUT_EVENTS.swap(0, Ordering::Relaxed),
+            look_calls = LOOK_CALLS_COUNT.swap(0, Ordering::Relaxed),
+            applied = APPLIED_COUNT.swap(0, Ordering::Relaxed),
+            stale = STALE_COUNT.swap(0, Ordering::Relaxed),
+            "mouse camera: input delivery interval"
+        );
+    }
+}
+
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
@@ -147,6 +176,7 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
+        if *DIAGNOSTICS && (dx != 0 || dy != 0) { INPUT_EVENTS.fetch_add(1, Ordering::Relaxed); }
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
     }
@@ -154,8 +184,26 @@ pub fn add_motion(dx: i32, dy: i32) {
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
+    if !active() { return; }
+    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     CAM_DX.store(0, Ordering::Relaxed);
     CAM_DY.store(0, Ordering::Relaxed);
+    LAST_LOOK_US.store(0, Ordering::Relaxed);
+    *latch = (0, 0, 0, 0);
+}
+
+// Same title fields already used by the radial wheel check.
+fn gameplay_look_allowed() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || crate::settings::is_open() { return false; }
+    // SAFETY: BASE is published only for the matched title build.
+    unsafe {
+        *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
+            && *((base + USER_PAUSE) as *const u8) == 0
+            && *((base + MENU_PAUSE) as *const u8) == 0
+            && *((base + SYS_PAUSE) as *const u8) == 0
+            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
+    }
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -166,23 +214,26 @@ pub fn camera_live() -> bool {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    recent_look(last, now_us()) && gameplay_look_allowed() && !cached_radial_wheel_active()
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
 /// for (menus, the map) is dropped, so the view does not jump afterwards.
 fn take_motion(block: usize) -> (i32, i32) {
+    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    let (dx, dy) = if !recent_look(last, now) {
+        if *DIAGNOSTICS && (dx != 0 || dy != 0) { STALE_COUNT.fetch_add(1, Ordering::Relaxed); }
+        (0, 0)
+    } else { (dx, dy) };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -205,9 +256,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mouse::mouse_captured() {
+    if *DIAGNOSTICS { LOOK_CALLS_COUNT.fetch_add(1, Ordering::Relaxed); }
+    report_motion();
+    if !mouse::mouse_captured() || !gameplay_look_allowed() || crate::mapmouse::is_map_active() {
         clear_motion();
-        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
@@ -244,6 +296,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
+            if *DIAGNOSTICS { APPLIED_COUNT.fetch_add(1, Ordering::Relaxed); }
         }
     });
 }
@@ -374,7 +427,16 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{parse_direct_camera, recent_look};
+
+    #[test]
+    fn low_fps_look_lifetime() {
+        for frame in [16_667, 100_000, 142_900, 258_900, 333_333] {
+            assert!(recent_look(1, 1 + frame));
+        }
+        assert!(!recent_look(1, 500_001));
+        assert!(!recent_look(0, 1));
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

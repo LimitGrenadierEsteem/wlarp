@@ -67,9 +67,15 @@ pub const FIXED: u32 = 64;
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
-/// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | STRENGTH | SCHEDULE;
+/// Opt-in integer strength reduction (requires FOLD).
+pub const STRENGTH: u32 = 128;
+/// Opt-in local SSA lifetime scheduling.
+pub const SCHEDULE: u32 = 256;
+/// Original default: keep existing shader-cache keys and output.
+pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST;
+/// Every available pass.
+pub const ALL: u32 = DEFAULT | STRENGTH | SCHEDULE;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -468,6 +474,9 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+        if passes & SCHEDULE != 0 {
+            self.schedule_lifetimes();
+        }
     }
 
     /// Per function: what a call of it does.
@@ -642,7 +651,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, changed: &mut bool, strength: bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -670,6 +679,19 @@ impl Module {
                         _ => return None,
                     };
                     return Some(self.k(ty, bits, r));
+                }
+                if strength && let Some(k) = kb.filter(|k| k.is_power_of_two() && *k > 1) {
+                    let replacement = match op {
+                        Bin::UDiv => Some((Bin::LShr, u64::from(k.trailing_zeros()))),
+                        Bin::URem => Some((Bin::And, k - 1)),
+                        _ => None,
+                    };
+                    if let Some((op, operand)) = replacement {
+                        let operand = self.k(ty, bits, operand);
+                        self.insts[i as usize].op = Op::Bin(op, a, operand);
+                        *changed = true;
+                        return None;
+                    }
                 }
                 match (op, ka, kb) {
                     (
@@ -1099,7 +1121,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, &mut changed, passes & STRENGTH != 0)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1449,6 +1471,47 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    #[test]
+    fn strength_reduces_only_unsigned_power_of_two_divisors() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let x = m.undef(ty);
+        for (op, expected, constant) in [(Bin::UDiv, Bin::LShr, 3), (Bin::URem, Bin::And, 7)] {
+            let eight = m.i32(8);
+            let V::Inst(i) = m.bin(b, op, x, eight) else { panic!("instruction"); };
+            let mut changed = false;
+            assert!(m.simplify(i, &mut changed, false).is_none());
+            assert!(!changed);
+            assert!(m.simplify(i, &mut changed, true).is_none());
+            assert!(changed);
+            assert!(matches!(m.insts[i as usize].op, Op::Bin(o,a,k) if o == expected && a == x && m.int_k(k)==Some((32,constant))));
+        }
+        for divisor in [0,3,7,9] {
+            let k = m.i32(divisor);
+            let V::Inst(i) = m.bin(b, Bin::UDiv, x, k) else { panic!("instruction"); };
+            let mut changed = false;
+            assert!(m.simplify(i,&mut changed,true).is_none());
+            assert!(!changed);
+        }
+    }
+
+    #[test]
+    fn instruction_counts_exclude_unreachable_and_removed_operations() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let other = m.new_block();
+        let a = m.i32(4);
+        let c = m.i32(8);
+        m.bin(b, Bin::Add,a,c);
+        m.bin(other,Bin::Mul,a,c);
+        m.terminate(b,Term::Ret);
+        m.terminate(other,Term::Ret);
+        assert_eq!(m.instruction_counts(),[1,0,1,1,0]);
+        m.optimise(FOLD|DEAD);
+        assert_eq!(m.instruction_counts(),[1,0,0,1,0]);
+    }
 
     use super::*;
 

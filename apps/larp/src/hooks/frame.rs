@@ -105,7 +105,9 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     let result = original(state);
     larp_hle::reflex::tick_end();
     // Script callbacks execute on the title update thread, outside Reflex's timed simulation.
-    crate::script_hook::on_game_tick();
+    if crate::script_hook::configured() {
+        crate::script_hook::on_game_tick();
+    }
     result
 }
 

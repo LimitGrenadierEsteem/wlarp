@@ -981,6 +981,21 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+static GLOBALS_ELIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn dedup_adjacent_globals(globals: &mut Vec<Global>) {
+    let before = globals.len();
+    globals.dedup();
+    if before != globals.len() {
+        GLOBALS_ELIDED.fetch_add((before - globals.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn dedup_report(frames: f64) {
+    let removed = GLOBALS_ELIDED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(removed, frames, removed_per_frame = removed as f64 / frames.max(1.0), "GPU adjacent global barriers elided");
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
@@ -1024,6 +1039,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        // The globals are emitted together in one group, with no GPU work
+        // between adjacent identical barriers. Never combine texture layouts,
+        // discard flags, or barriers across separate calls.
+        dedup_adjacent_globals(&mut read.kept);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1602,5 +1621,24 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+    #[test]
+    fn adjacent_globals_only_and_no_reordering() {
+        let a = FULL;
+        let b = Global { sync: [SYNC_ALL, SYNC_EXECUTE_INDIRECT], access: [ACCESS_COMMON, ACCESS_INDIRECT_ARGUMENT] };
+        let mut g = vec![a,a,b,b,a,a];
+        let ptr = g.as_ptr();
+        dedup_adjacent_globals(&mut g);
+        assert!(g == vec![a,b,a]);
+        assert_eq!(g.as_ptr(),ptr);
+        assert!(g.iter().any(Global::orders_indirect));
+        let mut empty = Vec::new();
+        dedup_adjacent_globals(&mut empty);
+        assert!(empty.is_empty());
     }
 }

@@ -850,9 +850,39 @@ pub(crate) fn report() {
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
+        // Always emit the full partition, independently of the top-40 cutoff.
+        // Queue intervals overlap; these are not additive frame critical-path costs.
+        let partition = gaps.inside.ticks.saturating_add(gaps.unsent.ticks)
+            .saturating_add(gaps.sent.ticks).saturating_add(gaps.unknown.ticks);
+        tracing::info!(queue = crate::queues::name(queue), frames,
+            measured_ms = queues[queue].0,
+            gap_ms = ms(gaps.all.ticks) / frames,
+            same_submission_ms = ms(gaps.inside.ticks) / frames,
+            not_submitted_ms = ms(gaps.unsent.ticks) / frames,
+            submitted_ms = ms(gaps.sent.ticks) / frames,
+            unknown_ms = ms(gaps.unknown.ticks) / frames,
+            partition_valid = partition == gaps.all.ticks,
+            gap_stretches = gaps.all.stretches,
+            "GPU submission gap attribution");
+        for (mask, s) in gaps.sent_behind.iter().enumerate() {
+            if s.stretches != 0 {
+                tracing::info!(queue = crate::queues::name(queue), frames, wait_mask = mask,
+                    submitted_ms = ms(s.ticks) / frames,
+                    late_ms = ms(gaps.sent_late[mask].ticks) / frames,
+                    stretches = s.stretches,
+                    "GPU submission wait attribution");
+            }
+        }
         let tag = ["", " (compute queue)"][queue];
+        for (rank, (programs, id, s)) in top_pipelines(&sums, 20).into_iter().enumerate() {
+            tracing::info!(queue = crate::queues::name(queue), rank = rank + 1, pso_id = id,
+                programs, frames, gpu_ms_per_frame = ms(s.ticks) / frames,
+                stretches = s.stretches, longest_ms = ms(s.longest),
+                "GPU pipeline hotspot (timestamp interval, includes intervening work)");
+        }
         for (name, s) in &sums {
-            if let Some(programs) = name.strip_prefix(DRAWS) {
+            let programs = pipeline_identity(name).map_or(name.as_str(), |(programs, _)| programs);
+            if let Some(programs) = programs.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
@@ -922,6 +952,7 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    crate::barriers::dedup_report(frames);
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -937,18 +968,40 @@ pub(crate) fn report() {
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
+// Session-local pipeline identities separate PSOs sharing shader programs.
+const PSO_SUFFIX: &str = " | PSO#";
+static NEXT_PSO: AtomicU64 = AtomicU64::new(1);
+fn pipeline_identity(name: &str) -> Option<(&str, u64)> {
+    let (programs, id) = name.rsplit_once(PSO_SUFFIX)?;
+    Some((programs, id.parse().ok()?))
+}
+fn top_pipelines(sums: &std::collections::HashMap<String, Sum>, limit: usize) -> Vec<(&str, u64, Sum)> {
+    let mut rows: Vec<_> = sums.iter().filter_map(|(name, sum)| {
+        let (programs, id) = pipeline_identity(name)?;
+        Some((programs, id, *sum))
+    }).collect();
+    rows.sort_unstable_by(|a,b| b.2.ticks.cmp(&a.2.ticks).then_with(|| a.1.cmp(&b.1)));
+    rows.truncate(limit);
+    rows
+}
+
 
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
     Cow::Borrowed(p.card_name.get_or_init(|| {
         let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
-        let text = match (p.compute, programs.is_empty()) {
+        let mut text = match (p.compute, programs.is_empty()) {
             (true, true) => "dispatches".to_owned(),
             (true, false) => programs.join(" + "),
             (false, true) => "draws".to_owned(),
             (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
         };
+        if times() {
+            use std::fmt::Write;
+            let id = NEXT_PSO.fetch_add(1, Ordering::Relaxed);
+            let _ = write!(text, "{PSO_SUFFIX}{id}");
+        }
         Box::leak(text.into_boxed_str())
     }))
 }
@@ -974,5 +1027,24 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod hotspot_tests {
+    use super::*;
+    #[test]
+    fn top_pipelines_excludes_gaps_and_keeps_identical_shader_sets_separate() {
+        let mut sums = std::collections::HashMap::new();
+        sums.insert("between lists".into(), Sum { ticks: 999, ..Sum::default() });
+        for id in 1..=25 {
+            sums.insert(format!("draws: pixel abcd{PSO_SUFFIX}{id}"), Sum { ticks: id * 10, stretches: 1, longest: id * 10 });
+        }
+        let rows = top_pipelines(&sums,20);
+        assert_eq!(rows.len(),20);
+        assert_eq!(rows[0].1,25);
+        assert_eq!(rows[19].1,6);
+        assert!(rows.iter().all(|r| r.0 == "draws: pixel abcd"));
+        assert!(pipeline_identity("pixel | PSO#invalid").is_none());
     }
 }

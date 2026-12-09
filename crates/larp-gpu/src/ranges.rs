@@ -41,6 +41,24 @@ pub(crate) fn joined<T: Ord + Copy>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
     ranges
 }
 
+/// Insert one half-open range into sorted, disjoint ranges, merging adjacent ranges.
+pub(crate) fn insert_joined<T: Ord + Copy>(ranges: &mut Vec<(T, T)>, from: T, to: T) {
+    if from >= to { return; }
+    if let Some(last) = ranges.last_mut() {
+        if from > last.1 { ranges.push((from, to)); return; }
+        if from >= last.0 { last.1 = last.1.max(to); return; }
+    } else { ranges.push((from, to)); return; }
+    let first = ranges.partition_point(|r| r.1 < from);
+    let end = first + ranges[first..].partition_point(|r| r.0 <= to);
+    if first == end {
+        ranges.insert(first, (from, to));
+    } else {
+        let merged = (from.min(ranges[first].0), to.max(ranges[end - 1].1));
+        ranges[first] = merged;
+        ranges.drain(first + 1..end);
+    }
+}
+
 pub(crate) fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more);
     *ranges = joined(std::mem::take(ranges));
@@ -116,6 +134,26 @@ mod tests {
         let b:Vec<_>=(0..64).map(|x|(x*4+1,x*4+2)).collect();
         assert!(!intersect_sorted(&a,&b));
         assert!(intersect_sorted(&a,&[(252,253)]));
+    }
+
+    #[test]
+    fn incremental_union_matches_batch_union() {
+        let mut state = 43u64;
+        let mut next = || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; (state % 1024) as usize };
+        for _ in 0..32 {
+            let mut all = Vec::new();
+            let mut incremental = Vec::new();
+            for _ in 0..256 {
+                let from = next();
+                let to = from + next() % 16;
+                all.push((from, to));
+                insert_joined(&mut incremental, from, to);
+                assert_eq!(incremental, joined(all.clone()));
+            }
+        }
+        let mut ranges = vec![(1, 3), (5, 7), (10, 12)];
+        insert_joined(&mut ranges, 3, 10);
+        assert_eq!(ranges, [(1, 12)]);
     }
 
     #[test]

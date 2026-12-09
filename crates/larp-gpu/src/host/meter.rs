@@ -266,6 +266,7 @@ impl Meter {
         late_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
+        super::submission_dependencies::profile_line();
         #[cfg(feature = "diagnostics")]
         crate::safecopy::steps_line(frames);
         #[cfg(feature = "diagnostics")]
@@ -470,6 +471,7 @@ impl Meter {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
+            crate::descriptor::host::capacity_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

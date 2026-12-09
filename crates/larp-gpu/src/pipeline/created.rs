@@ -58,6 +58,8 @@ const TAG: &[u8; 8] = b"VICPSOS1";
 const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
+mod catalog_io;
+mod recipe_index;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the graphics pipelines a draw actually used, a line each.
@@ -243,14 +245,7 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 impl Disk {
     fn read(dir: &Path) -> io::Result<Self> {
-        let bytes = match std::fs::read(dir.join(FILE)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        let mut keys = HashSet::new();
-        let whole = visit_listed(&bytes, |record| { keys.insert(record.key()); });
-        drop(bytes);
+        let (keys, whole) = recipe_index::load_or_scan(dir)?;
         let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
         Ok(Self {
             keys,
@@ -462,6 +457,7 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.
+#[cfg(test)]
 fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
         return 0;
@@ -475,14 +471,15 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     whole as u64
 }
 
-pub(crate) fn container_bytes() -> Vec<u8> {
-    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
-}
+mod shader_catalog;
+pub(crate) use shader_catalog::OwnedListedShaders;
 
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+#[cfg(test)]
+struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
 
+#[cfg(test)]
 impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         let mut entries = HashMap::new();
@@ -637,6 +634,7 @@ fn listed(body: &[u8]) -> Option<Listed> {
 /// Visits each valid recipe in file order, returning the append boundary.
 /// Process one at a time so the decoded graphics state of every earlier
 /// recipe does not accumulate while the pending pipelines are made.
+#[cfg(test)]
 fn visit_listed(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
     if !bytes.starts_with(TAG) {
         return 0;
@@ -661,8 +659,10 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 
 /// Visits every saved creation, or nothing without a catalog file.
 pub(crate) fn visit_list(visit: impl FnMut(Listed)) {
-    if let Some(bytes) = super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()) {
-        visit_listed(&bytes, visit);
+    if let Some(dir) = super::blobs::dir() {
+        if let Err(error) = catalog_io::visit_file(&dir.join(FILE), visit) {
+            tracing::warn!(%error, "pipeline catalog: read failed");
+        }
     }
 }
 

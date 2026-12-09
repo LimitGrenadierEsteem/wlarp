@@ -44,7 +44,7 @@ use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::askwhy::{Ask, Who};
-use crate::descriptor::host::HostHeap;
+use crate::descriptor::host::{DynamicLease, HostHeap};
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
@@ -120,7 +120,7 @@ impl Numbered {
 }
 
 struct HeapRun {
-    base: u32,
+    lease: DynamicLease,
     shown: Vec<u64>,
     handed: u64,
 }
@@ -703,11 +703,13 @@ pub(crate) fn ready(
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
-    if !m.heaps.contains_key(&key) {
-        // Held for the heap's life: not given back with a list's slots.
-        let base = heap.dynamic(COPIES + 1)?;
-        heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+    if !m.heaps.get(&key).is_some_and(|run| heap.owns_dynamic(run.lease)) {
+        // A host heap can be destroyed and its address reused. Never use
+        // the previous heap's cached physical range on the new heap.
+        m.heaps.remove(&key);
+        let lease = heap.dynamic(COPIES + 1)?;
+        heap.null_raw_uav_at(lease.first());
+        m.heaps.insert(key, HeapRun { lease, shown: Vec::new(), handed: 0 });
     }
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;
@@ -724,17 +726,20 @@ pub(crate) fn ready(
                 Some(c) => {
                     let (_, len) = c.span();
                     let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+                    heap.raw_uav_at(run.lease.first() + 1 + n as u32, &c.shadow.buffer, at, len);
                 }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+                None => heap.null_raw_uav_at(run.lease.first() + 1 + n as u32),
             }
             run.shown[n] = id;
         }
         run.handed = handed;
     }
-    let base = run.base;
+    let base = run.lease.first();
     const READ: usize = usize::MAX - 0x6d;
     let first_read = list.first_use(READ);
+    if first_read {
+        crate::descriptor::indirection::capture(list, run.lease, &run.shown);
+    }
     // Each copy once per list, whichever list numbered it. The title records
     // its lists on several threads, so a copy can be numbered by another list
     // (or by the frame's fault notes) after this list's first dispatch: this

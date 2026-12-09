@@ -15,24 +15,57 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+
+pub(crate) fn metadata_cache() -> Option<&'static Cache> { CACHE.get() }
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    match Cache::open(&dir) {
         Ok(cache) => {
+            let cache = if std::env::var_os("LARP_ASYNC_SHADER_CACHE").is_some_and(|v|v=="1") {
+                let workers=std::env::var("LARP_SHADER_CACHE_WRITERS").ok().and_then(|v|v.parse::<usize>().ok()).filter(|n|(1..=8).contains(n)).unwrap_or(4);
+                match cache.with_writer_pool(64<<20,4096,workers) {
+                    Ok(configured)=>configured,
+                    Err(_)=>match Cache::open(&dir) {
+                        Ok(c)=>c,
+                        Err(e)=>{tracing::warn!(error=%e,"shader cache unavailable");return;}
+                    }
+                }
+            } else { cache };
+            tracing::info!(folder=%dir.display(),async_requested=std::env::var_os("LARP_ASYNC_SHADER_CACHE").is_some_and(|v|v=="1"),"shader cache: opened");
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+    }
+}
+
+pub(crate) fn write_stats()->(usize,usize,u64) {
+    CACHE.get().map_or((0,0,0),|c|c.write_stats())
+}
+pub(crate) fn flush(timeout: std::time::Duration) {
+    if let Some(cache)=CACHE.get() {
+        let drained=cache.flush(timeout);
+        let (pending,bytes,failed)=cache.write_stats();
+        tracing::info!(drained,pending,bytes,failed,"shader cache: flush");
+        report_lookup();
+    }
+}
+
+pub(crate) fn report_lookup() {
+    if let Some(cache)=CACHE.get() {
+        let s=cache.lookup_stats();
+        tracing::info!(disk=s.disk,pending=s.pending,absent=s.absent,invalid=s.invalid,io_errors=s.io,
+            "shader cache: lookup outcomes");
     }
 }
 
@@ -43,10 +76,50 @@ pub(crate) fn counts() -> (u64, u64) {
 
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// program's key takes its own, [`cached`]), the persistent codec and compatibility epoch,
+/// and the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
+// Bump for semantic ABI changes outside the tracked translator and codec sources.
+// Engine release numbers are deliberately not part of this identity.
+const TRANSLATOR_ABI_EPOCH: u32 = 1;
+const CACHE_KEY_VERSION: u32 = 3;
+
+fn source_identity(sources: impl IntoIterator<Item = &'static str>, epoch: u32) -> blake3::Hasher {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"WLARP shader semantic ABI\0");
+    hash.update(&epoch.to_le_bytes());
+    for source in sources {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    hash
+}
+
+// Conservatively track all locked third-party crates. Workspace package
+// version changes alone must not invalidate the shader cache.
+fn dependency_identity(lock: &str, manifest: &str) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"external dependency manifest v1");
+    let lock = lock.replace("\r\n", "\n");
+    for package in lock.split("\n[[package]]").filter(|p|
+        p.lines().any(|line| line.starts_with("source = ")))
+    {
+        hash.update(&(package.len() as u64).to_le_bytes());
+        hash.update(package.as_bytes());
+    }
+    let manifest = manifest.replace("\r\n", "\n");
+    for line in manifest.lines() {
+        hash.update(&(line.len() as u64).to_le_bytes());
+        hash.update(line.as_bytes());
+    }
+    hash.finalize()
+}
+
+pub(crate) fn semantic_identity() -> &'static [u8; 32] {
+    build()
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -57,12 +130,13 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+        let mut hash = source_identity(
+            larp_shader::sources().iter().copied().chain([include_str!("shader_cache/codec.rs")]),
+            TRANSLATOR_ABI_EPOCH,
+        );
+        let dependencies = dependency_identity(include_str!("../../../Cargo.lock"),
+            include_str!("../../larp-shader/Cargo.toml"));
+        hash.update(dependencies.as_bytes());
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the
@@ -87,7 +161,13 @@ fn build() -> &'static [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+        let identity=hash.finalize();
+        tracing::info!(fingerprint=%identity.to_hex(),key_version=CACHE_KEY_VERSION,
+            abi_epoch=TRANSLATOR_ABI_EPOCH,shader_opt=larp_shader::emit::shader_opt(),
+            wave32=larp_shader::emit::host_uses_wave32(),
+            view_limit=larp_shader::emit::view_heap_limit(),title_limit=larp_shader::emit::view_title_limit(),
+            "shader cache: semantic identity");
+        *identity.as_bytes()
     })
 }
 
@@ -126,36 +206,6 @@ fn translation(
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
-}
-
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
-    fn id(&self) -> &'static str {
-        self.id
-    }
-    fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
-    }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
-    }
-}
-
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
-
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
 /// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
@@ -172,251 +222,28 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
-    };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
-        }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
-    }
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    // Keep a stable, versioned converter key stream, without
+    // copying the whole guest container into a temporary concatenation.
+    let key = CacheKey::from_parts(id, CACHE_KEY_VERSION, &[build, &[u8::from(wave32)],
+        &[u8::from(diagnostics)], rules, container]);
+    let (shader, built) = cache.get_or_build(key, |bytes| {
+        let _zone = larp_tracy::zone!("shader cache: decode");
+        decode(bytes)
+    }, || {
+        let shader = translate(container).map_err(anyhow::Error::msg)?;
+        let _zone = larp_tracy::zone!("shader cache: encode");
+        let bytes = encode(&shader);
+        Ok((shader, bytes))
+    }).map_err(|e| format!("{e:#}"))?;
+    let (counter, what) = if built { (&MISSES, "translated and cached") }
+        else { (&HITS, "from the cache") };
+    counter.fetch_add(1, Ordering::Relaxed);
+    tracing::trace!("shader cache: {what}");
+    Ok(shader)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
-const STAGES: [HwStage; 8] = [
-    HwStage::Ls,
-    HwStage::Hs,
-    HwStage::Es,
-    HwStage::Gs,
-    HwStage::Vs,
-    HwStage::Ps,
-    HwStage::Ms,
-    HwStage::Cs,
-];
-
-fn root_code(r: RootType) -> u32 {
-    match r {
-        RootType::Constants => 0,
-        RootType::Descriptor => 1,
-        RootType::Table => 2,
-        RootType::ImmediateSampler => 3,
-        RootType::ResourceHeap => 4,
-        RootType::SamplerHeap => 5,
-        RootType::Other(x) => 6 + x,
-    }
-}
-
-fn root_type(code: u32) -> RootType {
-    match code {
-        0 => RootType::Constants,
-        1 => RootType::Descriptor,
-        2 => RootType::Table,
-        3 => RootType::ImmediateSampler,
-        4 => RootType::ResourceHeap,
-        5 => RootType::SamplerHeap,
-        x => RootType::Other(x - 6),
-    }
-}
-
-/// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
-    let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
-    word(&mut out, stage);
-    word(&mut out, s.dxil.len() as u32);
-    out.extend(&s.dxil);
-    word(&mut out, s.user_data.len() as u32);
-    for u in &s.user_data {
-        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, s.samplers.len() as u32);
-    for sampler in &s.samplers {
-        for &v in sampler {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, s.static_samplers.len() as u32);
-    for t in &s.static_samplers {
-        let [u, v, w] = t.address;
-        let words = [
-            t.filter,
-            u,
-            v,
-            w,
-            t.mip_lod_bias.to_bits(),
-            t.max_anisotropy,
-            t.comparison,
-            t.border,
-            t.min_lod.to_bits(),
-            t.max_lod.to_bits(),
-        ];
-        for v in words {
-            word(&mut out, v);
-        }
-    }
-    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
-        word(&mut out, slots.len() as u32);
-        out.extend(slots);
-    }
-    word(&mut out, s.root_indexed_views.len() as u32);
-    for view in &s.root_indexed_views {
-        for value in [
-            u32::from(view.table_slot),
-            u32::from(view.constant_slot),
-            view.constant_dword,
-            view.byte_offset,
-            u32::from(view.shift),
-        ] {
-            word(&mut out, value);
-        }
-    }
-    word(&mut out, s.half_views.len() as u32);
-    for &(slot, dword) in &s.half_views {
-        word(&mut out, u32::from(slot));
-        word(&mut out, dword);
-    }
-    word(&mut out, s.half_accesses);
-    for n in s.lds_meetings {
-        word(&mut out, n);
-    }
-    word(&mut out, s.constant_reads.len() as u32);
-    for &(slot, dword, end, computed) in &s.constant_reads {
-        for value in [u32::from(slot), dword, end, computed] {
-            word(&mut out, value);
-        }
-    }
-    word(&mut out, s.slot_views.len() as u32);
-    for &(slot, entry) in &s.slot_views {
-        word(&mut out, u32::from(slot));
-        word(&mut out, entry);
-    }
-    out
-}
-
-fn decode(bytes: &[u8]) -> Option<HostShader> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
-    }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
-    }
-    let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
-    let n = r.word()? as usize;
-    let mut user_data = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        user_data.push(UserData {
-            index: r.word()?,
-            slot: u8::try_from(r.word()?).ok()?,
-            root: root_type(r.word()?),
-            dword: r.word()?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
-    }
-    let n = r.word()? as usize;
-    let mut static_samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
-    }
-    let root_cbvs = r.list()?;
-    let root_srvs = r.list()?;
-    let root_uavs = r.list()?;
-    let n = r.word()? as usize;
-    let mut root_indexed_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        root_indexed_views.push(RootIndexedView {
-            table_slot: u8::try_from(r.word()?).ok()?,
-            constant_slot: u8::try_from(r.word()?).ok()?,
-            constant_dword: r.word()?,
-            byte_offset: r.word()?,
-            shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut half_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let half_accesses = r.word()?;
-    let lds_meetings = [r.word()?, r.word()?];
-    let n = r.word()? as usize;
-    let mut constant_reads = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
-    }
-    let n = r.word()? as usize;
-    let mut slot_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views,
-        half_accesses,
-        lds_meetings,
-        constant_reads,
-        slot_views,
-    })
-}
+mod codec;
+use codec::{decode, encode};
 
 #[cfg(test)]
 #[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
@@ -437,7 +264,8 @@ fn page_boundary_shader_cache_replays_dispatch() {
     let cache = Cache::open(&dir).expect("create empty shader cache");
     let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
         let build = build();
-        cached(
+        let started = std::time::Instant::now();
+        let shader = cached(
             cache,
             "shader.dxil",
             build,
@@ -447,7 +275,10 @@ fn page_boundary_shader_cache_replays_dispatch() {
             container,
             translate,
         )
-        .expect("load shader translation")
+        .expect("load shader translation");
+        println!("shader cache lookup: {:.3} ms, {} DXIL bytes",
+            started.elapsed().as_secs_f64() * 1000.0, shader.dxil.len());
+        shader
     };
 
     let before = counts();
@@ -463,3 +294,40 @@ fn page_boundary_shader_cache_replays_dispatch() {
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
 }
+
+
+#[cfg(test)]
+#[test]
+fn semantic_identity_tracks_sources_codec_and_epoch() {
+    let identity = |sources, epoch| source_identity(sources, epoch).finalize();
+    assert_eq!(identity(["translator", "codec"], 1), identity(["translator", "codec"], 1));
+    assert_ne!(identity(["translator", "codec"], 1), identity(["translator2", "codec"], 1));
+    assert_ne!(identity(["translator", "codec"], 1), identity(["translator", "codec2"], 1));
+    assert_ne!(identity(["translator", "codec"], 1), identity(["translator", "codec"], 2));
+    assert_ne!(identity(["ab", "c"], 1), identity(["a", "bc"], 1));
+}
+
+
+#[cfg(test)]
+#[test]
+fn dependency_identity_ignores_workspace_version_but_tracks_external_changes() {
+    let lock = include_str!("../../../Cargo.lock");
+    let manifest = include_str!("../../larp-shader/Cargo.toml");
+    let updated = lock.split("\n[[package]]").map(|package| {
+        if package.lines().any(|line| line.starts_with("source = ")) {
+            package.to_owned()
+        } else {
+            package.replace(&format!("version = {:?}", env!("CARGO_PKG_VERSION")), r#"version = "999.0.0""#)
+        }
+    }).collect::<Vec<_>>().join("\n[[package]]");
+    assert_ne!(lock,updated);
+    let actual = dependency_identity(lock,manifest);
+    assert_eq!(actual,dependency_identity(&updated,manifest));
+    let changed = lock.replacen("checksum = \"", "checksum = \"changed-",1);
+    assert_ne!(actual,dependency_identity(&changed,manifest));
+    assert_ne!(actual,dependency_identity(lock,&format!("{manifest}\n# changed feature declaration")));
+}
+
+#[cfg(test)]
+#[test]
+fn print_semantic_cache_identity() { println!("shader_cache_identity={}",blake3::Hash::from_bytes(*build()).to_hex()); }

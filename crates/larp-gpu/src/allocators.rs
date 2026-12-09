@@ -102,7 +102,7 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: [Mutex<Vec<Arc<Pooled>>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -114,7 +114,7 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    FREE[kind].lock().unwrap_or_else(|e| e.into_inner()).push(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -127,7 +127,8 @@ impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
-        for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
+        // Keep each thread's backing vector capacity across frame boundaries.
+        for pooled in self.by_kind.iter_mut().flat_map(|pool| pool.drain(..)) {
             let mut state = lock(&pooled);
             state.taken = false;
             if state.leases == 0 {
@@ -204,7 +205,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = FREE[kind].lock().unwrap_or_else(|e| e.into_inner()).pop();
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -280,7 +281,7 @@ pub(crate) fn sent_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    let free = FREE.iter().map(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).len()).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",

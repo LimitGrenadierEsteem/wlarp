@@ -11,6 +11,7 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+pub(crate) mod indirection;
 #[cfg(test)]
 mod read_tests;
 pub(crate) mod stage;
@@ -311,13 +312,13 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+pub(crate) fn release_dynamic(heap: usize, lease: host::DynamicLease) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.release(first, n);
+        host.release(lease);
     }
 }
 
@@ -516,7 +517,7 @@ struct Views {
     shapes: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -653,7 +654,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -927,7 +928,7 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -941,7 +942,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1126,12 +1127,8 @@ pub(crate) fn make_waiting() {
             let Some((heap, index)) = shader_slot(handle) else {
                 continue;
             };
-            let same = match view(handle) {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
-                _ => false,
-            };
-            if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+            if let Some(Some(host)) = heap.host.get() {
+                host.mirror_waiting(index, handle, resource);
             }
         }
     }
@@ -1380,7 +1377,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1416,7 +1413,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
@@ -1458,11 +1455,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
-    let [tag, i, generation] = read_record::<3>(handle);
-    if tag != VIEW_TAG {
-        return None;
-    }
-    view_at(i, generation)
+    DescriptorSnapshot::read(handle).resolve()
 }
 
 /// The address in the record words `i` and `generation`, if they name a
@@ -1927,5 +1920,40 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+}
+
+/// Immutable record identity; resolution checks the live table generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DescriptorSnapshot { tag: u32, index: u32, generation: u32 }
+impl DescriptorSnapshot {
+    fn from_words([tag,index,generation]: [u32; 3]) -> Self { Self { tag,index,generation } }
+    fn read(handle: u64) -> Self { Self::from_words(read_record::<3>(handle)) }
+    fn key(self) -> u64 { u64::from(self.generation) << 32 | u64::from(self.index) }
+    fn resolve(self) -> Option<View> { if self.tag == VIEW_TAG { view_at(self.index,self.generation) } else { None } }
+}
+
+fn matches_waiting_resource(view: Option<&View>, resource: usize) -> bool {
+    matches!(view, Some(View::Shader(r, _) | View::Unordered(r, _, _)) if *r == resource)
+}
+
+#[cfg(test)]
+mod preparation_snapshot_tests {
+    use super::*;
+    #[test]
+    fn record_identity_includes_generation() {
+        let a=DescriptorSnapshot::from_words([VIEW_TAG,19,1]);
+        let b=DescriptorSnapshot::from_words([VIEW_TAG,19,2]);
+        assert_ne!(a.key(),b.key());
+        assert_eq!(a.key(),(1u64<<32)|19);
+        assert!(DescriptorSnapshot::from_words([0,19,1]).resolve().is_none());
+    }
+    #[test]
+    fn waiting_publication_rejects_other_resources() {
+        assert!(matches_waiting_resource(Some(&View::Shader(42,None)),42));
+        assert!(matches_waiting_resource(Some(&View::Unordered(42,0,None)),42));
+        assert!(!matches_waiting_resource(Some(&View::Shader(43,None)),42));
+        assert!(!matches_waiting_resource(Some(&View::Constant(42,256)),42));
+        assert!(!matches_waiting_resource(None,42));
     }
 }

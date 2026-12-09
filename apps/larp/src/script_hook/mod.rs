@@ -15,7 +15,10 @@ pub(crate) fn requested() -> bool {
 /// Called after initial import binding, before any title thread starts.
 pub(crate) fn prepare(exe: &Path, hash: &str, image: &LoadedImage,
     main: &BindReport, dependencies: Imports, dependency_modules: usize) {
-    if !requested() { return; }
+    if !requested() {
+        tracing::info!("ScriptHookVI: disabled (enable LARP_SCRIPT_HOOK=1 in engine settings)");
+        return;
+    }
     let Some(report) = abi::Integration::new(image, hash, main, dependencies, dependency_modules) else {
         tracing::warn!("ScriptHookVI: invalid guest identity; disabled");
         return;

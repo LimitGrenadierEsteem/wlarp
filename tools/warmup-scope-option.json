@@ -1,0 +1,22 @@
+{
+  "id": "preload-scope",
+  "group": "Performance",
+  "label": "Shader warm-up scope",
+  "description": "All: prepare the full saved catalog. Used: retain compute, critical and previously drawn pipelines; new graphics PSOs are prepared when requested. May introduce first-use stalls.",
+  "choices": [
+    {
+      "value": "all",
+      "label": "Full (default)",
+      "env": {
+        "LARP_PRELOAD_SCOPE": "all"
+      }
+    },
+    {
+      "value": "used",
+      "label": "Used PSOs (experimental)",
+      "env": {
+        "LARP_PRELOAD_SCOPE": "used"
+      }
+    }
+  ]
+}

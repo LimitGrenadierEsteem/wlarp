@@ -55,6 +55,26 @@ mod hardware_test;
 #[cfg(test)]
 #[path = "blobs/tests.rs"]
 mod tests;
+#[path = "blobs/early_hint.rs"]
+mod early_hint;
+
+pub(super) fn early_admission_enabled() -> bool {
+    early_hint::enabled()
+}
+pub(super) fn early_blob_valid(guest: &str) -> bool {
+    early_hint::lookup(guest)
+}
+pub(super) fn remember_warmup_hint(guest: &str) {
+    if let Some(native) = LAST_WARM_BLOB.with(|slot| slot.borrow_mut().take()) {
+        early_hint::remember(guest, &native);
+    }
+}
+pub(super) fn flush_early_index() { early_hint::flush(); }
+pub(super) static EARLY_PASSED: AtomicU64 = AtomicU64::new(0);
+pub(super) fn record_early_pass() {
+    EARLY_PASSED.fetch_add(1, Relaxed);
+    PASSED_OVER.fetch_add(1, Relaxed);
+}
 
 /// The cache's folder for pipelines: driver blob directories under it, the
 /// lists of the title's creations (`super::created`) beside them.
@@ -394,6 +414,7 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static LAST_WARM_BLOB: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -403,6 +424,7 @@ thread_local! {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
+    LAST_WARM_BLOB.with(|slot| { slot.borrow_mut().take(); });
     WARMING.set((warming, false));
     let made = make();
     let (_, passed) = WARMING.replace((false, false));
@@ -416,10 +438,24 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// Own disk reads directly; pending writes still share their Arc.
+enum BlobBytes {
+    Pending(Arc<[u8]>),
+    Disk(Vec<u8>),
+}
+impl BlobBytes {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Pending(bytes) => bytes,
+            Self::Disk(bytes) => &bytes[HEADER..],
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(BlobBytes),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -429,7 +465,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(BlobBytes::Pending(blob.clone()));
     }
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -443,7 +479,7 @@ fn read(store: &Store, name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole { Found::Blob(BlobBytes::Disk(bytes)) } else { Found::Damaged }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -522,6 +558,21 @@ static COUNTS: Counts = Counts {
     blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
 
+/// Aggregate wall-clock work across workers (not elapsed startup time).
+pub(crate) fn warmup_timing() {
+    let totals = |timed: &[Timed; 3]| timed.iter().map(|t| t.0[1].load(Relaxed)).sum::<u64>() / 1000;
+    tracing::info!(
+        read_ms = COUNTS.read.0[1].load(Relaxed) / 1000,
+        read_count = COUNTS.read.n(),
+        driver_cached_ms = totals(&COUNTS.with_blob),
+        driver_compile_ms = totals(&COUNTS.without),
+        get_blob_ms = COUNTS.get_blob.0[1].load(Relaxed) / 1000,
+        write_ms = COUNTS.write.0[1].load(Relaxed) / 1000,
+        write_failed = COUNTS.write_failed.load(Relaxed),
+        damaged = COUNTS.damaged.load(Relaxed),
+        "pipeline warmup: accumulated stage timings");
+}
+
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
@@ -547,6 +598,9 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+        if early_hint::enabled() {
+            LAST_WARM_BLOB.with(|slot| *slot.borrow_mut() = Some(name.to_owned()));
+        }
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -558,12 +612,12 @@ fn pipeline_in<T>(
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                create(Some(blob.bytes()))
             };
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    COUNTS.blob_bytes[kind].fetch_add(blob.bytes().len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -785,6 +839,7 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    early_hint::flush();
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));

@@ -451,7 +451,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             })
             .unwrap_or_default();
         if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
+            out.push((shadow, ranges));
         }
         true
     });
@@ -692,18 +692,17 @@ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in one run).
 fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+    let reused = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let most = n.saturating_mul(4).max(1 << 20);
+        let fit = pool.iter().enumerate()
+            .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
+            .min_by_key(|(_, v)| v.capacity())
+            .map(|(i, _)| i);
+        fit.map(|i| pool.swap_remove(i))
     };
+    // A pool miss can allocate a large buffer; never do that under the shared lock.
+    let mut v = reused.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
@@ -746,37 +745,10 @@ fn give_back(v: Vec<u8>) {
 
 const NOT_WATCHED: u8 = 2;
 
-// Fixed-size equality compiles to two SIMD comparisons on Windows x64.
-// Only the first or last unequal chunk needs a byte-wise search.
-const DIFF_CHUNK: usize = 32;
-
-/// Where `a` and `b` first differ within their common length.
-fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    let len = a.len().min(b.len());
-    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
-    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
-    let (offset, a, b) = match a_chunks.iter().zip(b_chunks).position(|(x, y)| x != y) {
-        Some(i) => (i * DIFF_CHUNK, &a_chunks[i][..], &b_chunks[i][..]),
-        None => (len - a_tail.len(), a_tail, b_tail),
-    };
-    a.iter().zip(b).position(|(x, y)| x != y).map(|i| offset + i)
-}
-
-/// Where `a` and `b` last differ within their common length.
-fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    let len = a.len().min(b.len());
-    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
-    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
-    if let Some(i) = a_tail.iter().zip(b_tail).rposition(|(x, y)| x != y) {
-        return Some(len - a_tail.len() + i);
-    }
-    let chunk = a_chunks.iter().zip(b_chunks).rposition(|(x, y)| x != y)?;
-    a_chunks[chunk]
-        .iter()
-        .zip(&b_chunks[chunk])
-        .rposition(|(x, y)| x != y)
-        .map(|i| chunk * DIFF_CHUNK + i)
-}
+mod byte_diff;
+use byte_diff::{first_difference, last_difference, visit_changed_runs, changed_runs};
+#[cfg(test)]
+use byte_diff::changed_runs_scalar;
 
 /// The unit shader writes are looked for and put back in.
 const PIECE: usize = 64 << 10;
@@ -802,159 +774,11 @@ const PIECE: usize = 64 << 10;
 // own copies write title memory and not the copy, and the card runs the
 // lists only afterwards).
 
-type Job = Box<dyn FnOnce() + Send>;
-
-/// Threads kept for [`wide`]: what they are to do, a batch to each call
-/// of it, and the word that there is something.
-struct Workers {
-    jobs: Mutex<Vec<WideBatch>>,
-    more: std::sync::Condvar,
-}
-
-/// The jobs of one call of [`wide`] not yet taken: the call's number and
-/// the jobs.
-struct WideBatch {
-    id: u64,
-    jobs: std::collections::VecDeque<Job>,
-}
-
-thread_local! {
-    /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
-    static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The calling thread's calls of [`wide`] are counted apart from the
-/// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
-pub(crate) fn wide_behind() {
-    WIDE_BEHIND.with(|b| b.set(true));
-}
-
-/// Since the last frame-rate line, of [`wide`] calls of more than one job:
-/// calls of the submitting side and their wall time (microseconds), the
-/// time those callers waited for the kept threads after their own jobs;
-/// the same for calls from behind ([`wide_behind`]); jobs of another call
-/// run by a caller.
-static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-
-/// [`WIDE_POOL`], taken.
+mod workers;
+use workers::{Job, wide};
+pub(crate) use workers::{wide_behind, wide_run};
 #[cfg(feature = "diagnostics")]
-pub(crate) fn wide_stats() -> [u64; 7] {
-    std::array::from_fn(|i| WIDE_POOL[i].swap(0, Ordering::Relaxed))
-}
-
-/// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
-    let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
-    batches.retain(|b| !b.jobs.is_empty());
-    job
-}
-
-fn workers() -> &'static Workers {
-    static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(Vec::new()),
-        more: std::sync::Condvar::new(),
-    });
-    STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
-        for i in 0..n {
-            let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
-                crate::host::frame_thread();
-                let workers = WORKERS.get().expect("made above");
-                loop {
-                    let job = {
-                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                        let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                        loop {
-                            if let Some(job) = next_job(&mut jobs) {
-                                break job;
-                            }
-                            jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
-                        }
-                    };
-                    let _zone = larp_tracy::zone!("refresh job");
-                    job();
-                }
-            });
-        }
-    });
-    workers
-}
-
-/// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
-    let _zone = larp_tracy::zone!("refreshes spread over threads");
-    if jobs.len() < 2 {
-        for job in jobs {
-            job();
-        }
-        return;
-    }
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    let id = CALLS.fetch_add(1, Ordering::Relaxed);
-    let behind = WIDE_BEHIND.with(|b| b.get());
-    let started = std::time::Instant::now();
-    let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
-    {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let jobs = jobs
-            .into_iter()
-            .map(|job| {
-                let left = left.clone();
-                Box::new(move || {
-                    job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
-                }) as Job
-            })
-            .collect();
-        queue.push(WideBatch { id, jobs });
-    }
-    workers.more.notify_all();
-    loop {
-        let job = {
-            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            // Whatever is at the head of the line.
-            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
-            let job = next_job(&mut queue);
-            if foreign && job.is_some() {
-                WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
-            }
-            job
-        };
-        match job {
-            Some(job) => {
-                let _zone = larp_tracy::zone!("refresh job");
-                job()
-            }
-            None => break,
-        }
-    }
-    let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
-    drop(n);
-    let at = if behind { 3 } else { 0 };
-    WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
-    WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
-}
-
-/// [`wide`], for the host's own work on host copies (a submission's
-/// refreshes, the merge of what shaders wrote to card copies).
-pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide(jobs);
-}
+pub(crate) use workers::wide_stats;
 
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
@@ -1110,24 +934,25 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
-    // What a job finds: (which scan, its place among that scan's jobs, the
-    // pieces).
-    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
-    // A job's part of a scan: the scan, then which and place.
-    type Part = (usize, usize, usize, usize, usize, usize, usize);
-    let found: Arc<Mutex<Found>> = Arc::default();
+    // Each job writes a private result slot. Slots follow the order in which
+    // scans were partitioned, so joining them needs neither a shared result
+    // mutex nor a sort.
+    type Found = Vec<(usize, Vec<(usize, usize)>)>;
+    type Part = (usize, usize, usize, usize, usize, usize);
+    let mut results: Vec<Arc<std::sync::OnceLock<Found>>> = Vec::new();
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
     let mut bytes = 0;
-    let flush = |group: &mut Vec<Part>, jobs: &mut Vec<Job>| {
+    let mut flush = |group: &mut Vec<Part>, jobs: &mut Vec<Job>| {
         let group = std::mem::take(group);
         if group.is_empty() {
             return;
         }
-        let found = found.clone();
+        let found = Arc::new(std::sync::OnceLock::new());
+        results.push(found.clone());
         jobs.push(Box::new(move || {
             let mut mine: Found = Vec::with_capacity(group.len());
-            for (data, before, start, from, to, which, place) in group {
+            for (data, before, start, from, to, which) in group {
                 let mut pieces = Vec::new();
                 let mut at = from;
                 while at < to {
@@ -1147,14 +972,14 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     }
                     at += n;
                 }
-                mine.push((which, place, pieces));
+                mine.push((which, pieces));
             }
-            found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+            assert!(found.set(mine).is_ok(), "each result slot has one producer");
         }));
     };
     let count = scans.len();
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
-        let (mut at, mut place) = (from, 0);
+        let mut at = from;
         while at < to {
             // Cut where pieces end, so that every job sees whole pieces.
             let room = (WIDE_JOB - bytes).max(PIECE);
@@ -1165,9 +990,8 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     next = (at + PIECE - (start + at) % PIECE).min(to);
                 }
             }
-            group.push((data, before, start, at, next, which, place));
+            group.push((data, before, start, at, next, which));
             bytes += next - at;
-            place += 1;
             at = next;
             if bytes >= WIDE_JOB {
                 flush(&mut group, &mut jobs);
@@ -1177,11 +1001,13 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     }
     flush(&mut group, &mut jobs);
     wide(jobs);
-    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
-    found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
-    for (which, _, pieces) in found {
-        out[which].extend(pieces);
+    for slot in results {
+        let found = Arc::try_unwrap(slot).ok().and_then(std::sync::OnceLock::into_inner)
+            .expect("all comparison jobs have completed");
+        for (which, pieces) in found {
+            out[which].extend(pieces);
+        }
     }
     out
 }
@@ -1275,113 +1101,6 @@ static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// [`MERGED`], taken.
 pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
-}
-
-/// The runs of bytes where `now` differs from `was` (of one length), as
-/// (offset, bytes) in order: every differing byte is in a run and no equal
-/// byte is.
-fn visit_changed_runs_scalar(now: &[u8], was: &[u8], mut visit: impl FnMut(usize, usize)) {
-    let n = now.len().min(was.len());
-    let mut i = 0;
-    while i < n {
-        // Equal bytes, eight at a time while they last.
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        visit(first, i - first);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn visit_changed_runs_avx2(now: &[u8], was: &[u8], mut visit: impl FnMut(usize, usize)) {
-    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
-
-    let n = now.len().min(was.len());
-    let now_ptr = now.as_ptr();
-    let was_ptr = was.as_ptr();
-    let mut i = 0;
-    while i < n {
-        // Skip equal bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len(), and _mm256_loadu_si256
-            // permits arbitrary byte alignment.
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
-            };
-            if eq == u32::MAX {
-                i += 32;
-            } else {
-                i += (!eq).trailing_zeros() as usize;
-                break;
-            }
-        }
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        // Skip differing bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len().
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
-            };
-            if eq == 0 {
-                i += 32;
-            } else {
-                i += eq.trailing_zeros() as usize;
-                break;
-            }
-        }
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        visit(first, i - first);
-    }
-}
-
-fn visit_changed_runs(now: &[u8], was: &[u8], visit: impl FnMut(usize, usize)) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: runtime AVX2 feature check succeeded above.
-            return unsafe { visit_changed_runs_avx2(now, was, visit) };
-        }
-    }
-    visit_changed_runs_scalar(now, was, visit)
-}
-
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
-    let mut runs = Vec::new();
-    visit_changed_runs(now, was, |a, n| runs.push((a, n)));
-    runs
-}
-
-#[cfg(test)]
-fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
-    let mut runs = Vec::new();
-    visit_changed_runs_scalar(now, was, |a, n| runs.push((a, n)));
-    runs
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -3116,10 +2835,7 @@ impl Shadow {
             return;
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        match dirty.last_mut() {
-            Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
-            _ => dirty.push((from, to)),
-        }
+        crate::ranges::insert_joined(&mut dirty, from, to);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
@@ -3263,8 +2979,11 @@ impl Shadow {
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            dirty
+            // Dirty ranges are sorted and coalesced at insertion.
+            let first = dirty.partition_point(|r| r.1 <= at);
+            dirty[first..]
                 .iter()
+                .take_while(|r| r.0 < at + n)
                 .copied()
                 .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
                 .filter(|&(a, b)| a < at + n && b > at)
@@ -5165,4 +4884,30 @@ mod grid_start_tests {
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn parallel_piece_results_follow_original_scan_order() {
+    let len = 3 * WIDE_JOB + 123;
+    let old = vec![0u8; len];
+    let mut now = old.clone();
+    for at in (0..len).step_by(PIECE * 3 + 17) { now[at] = 1; }
+    let ranges = [(11, len - 3), (PIECE + 19, WIDE_JOB + 37), (9, 9), (0, len)];
+    let start = 173usize;
+    let scans = ranges.iter().map(|&(from,to)| {
+        (now.as_ptr() as usize, old.as_ptr() as usize, start, from, to)
+    }).collect();
+    let actual = find_pieces(scans);
+    let expected: Vec<Vec<(usize,usize)>> = ranges.iter().map(|&(from,to)| {
+        let mut pieces = Vec::new();
+        let mut at = from;
+        while at < to {
+            let n = (PIECE - (start + at) % PIECE).min(to - at);
+            if now[at..at+n] != old[at..at+n] { pieces.push((at,n)); }
+            at += n;
+        }
+        pieces
+    }).collect();
+    assert_eq!(actual, expected);
 }

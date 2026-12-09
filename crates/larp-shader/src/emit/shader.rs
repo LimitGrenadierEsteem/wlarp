@@ -800,6 +800,10 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static LIVE_PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let live_before = (*LIVE_PROFILE.get_or_init(|| std::env::var("LARP_SHADER_LIVENESS").is_ok_and(|v| v == "1"))).then(|| self.m.ssa_liveness());
+        let before = (*PROFILE.get_or_init(|| std::env::var("LARP_SHADER_COUNTS").is_ok_and(|v| v == "1"))).then(|| self.m.instruction_counts());
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -815,6 +819,17 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+        }
+        if let Some(before) = live_before {
+            let after = self.m.ssa_liveness();
+            eprintln!("shader_ssa_liveness hash={:016x} passes={passes:#x} before={before:?} after={after:?} wave={:?} threads={:?}",super::by_hash::current_hash(),self.wave_size,self.threads);
+        }
+        if let Some(before) = before {
+            let after = self.m.instruction_counts();
+            eprintln!("shader_instruction_counts hash={:016x} passes={passes:#x} blocks_before={} blocks_after={} instructions_before={} instructions_after={} calls_before={} calls_after={} wave={:?} threads={:?} lds_dwords={}",
+                super::by_hash::current_hash(), before[0], after[0],
+                before[1]+before[2]+before[3], after[1]+after[2]+after[3],
+                before[4], after[4], self.wave_size, self.threads, self.lds_dwords);
         }
         let mut resources = None;
         let mut bindings = Vec::new();
